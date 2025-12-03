@@ -1,5 +1,99 @@
 
 function Get-ServerStatus{
+        <#
+        .SYNOPSIS
+        Checks if a server is up and other things
+
+        .DESCRIPTION
+        A server status script with options to check for other things
+        Runs a tcp connect initially instead of a ping then verifies winrm by getting OS
+        Can check for stopped services and windows updates as of 11/20/2025
+        Author Chris-calmatas
+        email chris@calmatlas.com
+        website technicallyrambling.calmatlas.com
+
+        .Parameter ComputerName
+        optional string
+        Providing a computer name ignores searchbase and listpath and runs the checks against just the one computer
+        An IP should work here too
+
+        .Parameter Path
+        optional string
+        Defaut C:\temp
+        Path to a directory where output files will be stored. e.g. "C:\temp"
+        The path must already exist. There is no error checking.
+
+        .Parameter ListPath
+        optional list
+        Path to a list of computers to check. e.g. "C:\temp\serverList.csv"
+        The file should be a csv with a "Name" header.
+        The output from get-adcomputer works.
+        e.g. Get-AdComputer -filter *|Export-csv -Path "C:\temp\computers.csv" -NoTypeInformation
+
+        .Parameter SearchBase
+        optional string
+        Same format as ad commands. e.g. "OU=Member Servers,DC=contoso,DC=com"
+        Seearchbase has least priority. This will be ignored if a list or computer name is involved.
+
+        .Parameter Credential
+        optional switch
+        Run the script as an admin with rights to the servers if possible but, 
+        Calling credential will prompt for creds.
+        There is no error checking here.
+        If you typo your password and run this against more many servers your account will be disabled by AD
+
+        .Parameter ServiceExclusions
+        optional list of services to ignore
+
+        .Parameter DaysSinceLastUpdate
+        optional int
+        An issue if updates occured older than this number odays
+        Default 20 days
+
+        .Parameter Split
+        optional int
+        Splits the outputs into this many files
+
+        .Parameter NoCSV
+        optional switch
+        Show the output to the screen instead of making CSVs
+
+        .Parameter OfflineIsIssue
+        optional switch
+        Default false. Servers that don't respond get logged as connection error, but not counted as issues.
+        If true, Servers are included int he issues file
+
+        .Parameter CheckUpdates
+        optional switch
+        In addition to checking for connectivity, check if updates have occurred
+        This is set automatically if DaysSinceLastUpdate is explicitly set
+
+        .Parameter CheckServices
+        optional switch
+        In addition to checking for connectivity, check if automatic services are running
+
+        .Parameter DoNotUpdateList
+        optional array
+        A list of computer names to remove before running any checks
+        This can be ip addresses, fqdn, or friendly names, but must match whatever the serverlist is using.
+        Examples:
+        If you use searchbase to include, then use name for exclude
+        If you use a list of IP addresses, then use ip addreses to exclude
+        There is no mix and match.
+        The server status script does not do dns lookups explicitly
+
+        .Parameter DoNotUpdatePath
+        optional string
+        The path to a csv that includes a Name header. 
+        Servers in this list will be removed before processing.
+
+        .OUTPUTS
+        $results.ConnError = @{}
+        $results.All_Issues = @{}
+        $results.ExcludedServers = @{}
+
+        Additionally CSVs are created
+    #>
     param(
         [Parameter(Position = 0)][String]$ComputerName,
         [String]$Path = "C:\temp",
@@ -14,7 +108,8 @@ function Get-ServerStatus{
         [Switch]$CheckUpdates,
         [Switch]$CheckAll,
         [Switch]$CheckServices,
-        [Switch]$AttemptServiceRestart
+        [Array]$DoNotUpdateList,
+        [String]$DoNotUpdatePath
     )
 
     # Get a list of computers from the given listpath and prepare to output CSVs
@@ -86,7 +181,31 @@ function Get-ServerStatus{
     $results = @{}
     $results.ConnError = @{}
     $results.All_Issues = @{}
+    $results.ExcludedServers = @{}
 
+    # Remove the excluded servers and give them their own list.
+    if($DoNotUpdateList -or $DoNotUpdatePath){    
+        if($DoNotUpdateList){
+            $DoNotUpdateList.ForEach{
+                $results.ExcludedServers[$_] += $serverTable[$_]
+                $serverTable.Remove($_)
+            }
+        }
+        if($DoNotUpdatePath){
+            $doNotUpdateNames = (Import-Csv -Path $DoNotUpdatePath).name
+            $DoNotUpdateNames.ForEach{
+                $results.ExcludedServers[$_] += $serverTable[$_]
+                $serverTable.Remove($_)
+            }
+        }
+        Write-Host "Excluding $($results.ExcludedServers.count)"
+    }
+    $results.Removed = @{}
+    
+    If($serverTable.Count -eq 0 -or -not $serverTable){
+        Write-Host "No servers to check"
+        return $results.ExcludedServers
+    }
     ###
     # Check availability
     Write-Host "Checking connectivity"
@@ -100,6 +219,9 @@ function Get-ServerStatus{
         }
         Add-Member -InputObject $server -NotePropertyName "Ping" -NotePropertyValue $isOnline
         Add-Member -InputObject $server -NotePropertyName "WinRM" -NotePropertyValue $isManageable
+        if(-not $isManageable){
+             $results.ConnError[$_] = $serverTable.$_
+        }
     }
     # Write the results to serverTable
     $manageableServerNames = ($serverTable.Values | Where-Object{$_.WinRM}).Name
@@ -120,6 +242,11 @@ function Get-ServerStatus{
             BootTime = $cimInstance.LastBootUpTime
             OS = $cimInstance.Caption
         }
+    }
+
+    if($manageableServerNames.count -eq 0 -or -not $manageableServerNames){
+        Write-Host "Cannot connect to any servers"
+        return $results
     }
     Write-Host "Getting Server Info"
     $invokeCommandParams.ComputerName = $manageableServerNames
@@ -185,7 +312,7 @@ function Get-ServerStatus{
         }
 
         # Check that any service set to automatically start is running.
-        if($CheckServices -or $ServiceExclusions -or $CheckAll -or $AttemptServiceRestart){
+        if($CheckServices -or $ServiceExclusions -or $CheckAll){
             Write-Host "Getting stopped services"
             # Add uptime before running the service check
             $connectedServerNames.foreach{
@@ -227,11 +354,6 @@ function Get-ServerStatus{
         }
     }
 
-    # Don't build CSVs for a single machine
-    if($ComputerName){
-        return $serverTable.Values
-    }
-
     # Split the CSVs into parts
     [int]$totalIssues = $results.All_Issues.Values.count
     Write-Host "$totalIssues issues found"
@@ -253,9 +375,9 @@ function Get-ServerStatus{
     }
 
     $results.All = $serverTable
-    if(-not $NoCSV){
+    if(-not $NoCSV -or -not $ComputerName){
         # Export the CSVs
-        $results.Keys|ForEach-Object {
+        $results.Keys|ForEach-Object {  
             if($results.$_.Values.count){
                 $params = @{
                     Path = "$outputFolder\$($_)_$timestamp.csv"
@@ -266,7 +388,7 @@ function Get-ServerStatus{
         }
         Write-Host "CSVs saved to $outputFolder"
     } else {
-        return $results.All.Values
+        return $results
     }
 }
 
@@ -290,51 +412,6 @@ function Test-TCPPort{
 }
 
 function Format-NormalizeObject{
-    <#
-        .SYNOPSIS
-        Normalizes and array of different objects to reduce data loss
-
-        .DESCRIPTION
-        An array of objects will not display correct if the objects don't all share 
-        the same properties. 
-
-        This becomes a problem if you iterate through a collection of objects and only
-        add properties to some of them, but still want to display all of them.
-
-        This script was created for the specific use case of importing a CSV, adding 
-        fields to some of the rows, and then exporting the modified CSV.
-
-        Example:
-        >$object1 = [pscustomobject]@{Header1 = "object1"}
-        >$object2 = [pscustomobject]@{Header1 = "object2"; Header2 = "object2"}
-        >$array = @($object1, $object2)
-
-        >return $array
-        Header1
-        -------
-        object1
-        object2
-
-        >$normalized = Format-NormalizeObject -InputObject $array
-        >return $normalized
-        Header1 Header2
-        ------- -------
-        object1
-        object2 object2
-
-        .INPUTS
-        An array of objects. The input must support the ForEach function and 
-        contain .PSObject.Properties.Name
-
-        .OUTPUTS
-        An array of objects in which every object has the same properties.
-
-        The output of $outputObject.gettype() is: 
-        
-        IsPublic IsSerial Name                                     BaseType
-        -------- -------- ----                                     --------
-        True     True     Object[]                                 System.Array
-    #>
     param(
         [Parameter(Mandatory=$true)][Array]$InputObject
     )
@@ -344,24 +421,25 @@ function Format-NormalizeObject{
     return $outputObject
 }
 
-$params = @{
-    # Optional path for output. default is c:\temp\
-    # Path = "E:\OSUpdateResults"
+# #First Example - Specify a name and don't get a csv, prompt for creds
+# $firstParams = @{
 
-    # Optional path to server list. Specifying a list ignores a given searchbase
-    # ListPath = "C:\temp\ServerList.csv"
+#     # Optional. Specify a computer name to scan. Providing a computer name ignores both the listpath and searchbase
+#     ComputerName = "spmecm"
+# }
 
-    # Optional. Specify a computer name to scan. Providing a computer name ignores both the listpath and searchbase
-    # ComputerName = "spaclxray"
+# $results = Get-ServerStatus @firstParams
 
-    # Optional.
-    # SearchBase = "OU=Member Servers,DC=calmatlas,DC=com"
-
-    # Optional. Credentials to connect to servers
-    Credential = get-credential
-    
-    # Optional, these services will not show up on the Issues Report
-    ServiceExclusions = @(
+# Second example - Use searchbase and a list to check connectivity by ou and prompnt for creds
+$secondParams = @{
+    #Ask for an A Account
+    #Credential = Get-Credential
+    # Exclude a list from an ou
+    DoNotUpdatePath = "C:\temp\excludeList.csv"
+    # Include an ou
+    SearchBase = "OU=Production Servers,OU=Member Servers,DC=calmatlas,DC=com"
+    CheckAll = $true
+        ServiceExclusions = @(
         "CDPSvc",
         "MapsBroker",
         "MSExchangeNotificationsBroker",
@@ -371,28 +449,35 @@ $params = @{
         "edgeupdate",
         "gupdate",
         "wuauserv",
+        "CyOptics",
         "GoogleUpdater"
     )
-
-    # Optional. Default is 20 days. Setting this implies $CheckUpdates
-    # Servers updated within this timeframe are considered good.
-    DaysSinceLastUpdate = 5
-
-    # Optional. Splits the Issues Report into this number of files
-    # Split = 3
-
-    # Return the list of results but don't make csv files
-    # NoCSV = $true
-    
-    # Add the server to the list of issues the script cannot connect to it
-    # OfflineIsIssue = $true
-
-    CheckUpdates = $true
-    CheckServices = $true
-    #AttemptServiceRestart = $true
-    #CheckAll = $true
-
-    Path = "D:\temp"
-    
 }
-Get-ServerStatus @params -SearchBase "OU=Member Servers,DC=calmatlas,DC=com"
+
+Get-ServerStatus @secondParams
+
+# # Third example - Use csv files and run as an admin but ignore common failed services
+# $thirdParams = @{
+#     # Include list from file
+#     ListPath = "C:\temp\manualList.csv"
+#     # Services to ignore
+#     ServiceExclusions = @(
+#         "CDPSvc",
+#         "MapsBroker",
+#         "MSExchangeNotificationsBroker",
+#         "RemoteRegistry",
+#         "sppsvc",
+#         "WbioSrvc",
+#         "edgeupdate",
+#         "gupdate",
+#         "wuauserv",
+#         "CyOptics"
+#         "GoogleUpdater"
+#     )
+#     # Check all
+#     CheckAll = $true
+#     # Exclude list from file
+#     DoNotUpdatePath = "C:\temp\excludeList.csv"
+# }
+
+# Get-ServerStatus @thirdParams
